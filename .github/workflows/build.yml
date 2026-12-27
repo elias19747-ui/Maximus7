@@ -1,0 +1,313 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Write the app
+        run: |
+          mkdir -p app/src/main/java/com/example/antenna
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          echo 'android.useAndroidX=true' > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.example.antenna'
+            compileSdk 35
+            defaultConfig { applicationId 'com.example.antenna'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          dependencies {
+            implementation 'androidx.media3:media3-exoplayer:1.5.1'
+            implementation 'androidx.media3:media3-exoplayer-hls:1.5.1'
+            implementation 'androidx.media3:media3-ui:1.5.1'
+          }
+          EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#1C1412" android:pathData="M0,0h108v108h-108z"/>
+            <path android:fillColor="#B3261E" android:pathData="M28,52C26,28 40,18 54,18C68,18 82,28 80,52L72,48C72,34 64,29 54,29C44,29 36,34 36,48z"/>
+            <path android:fillColor="#D9A441" android:pathData="M34,56C34,39 42,32 54,32C66,32 74,39 74,56L78,82L64,88L60,68L57,68L57,86L51,86L51,68L48,68L44,88L30,82z"/>
+            <path android:fillColor="#1C1412" android:pathData="M38,54L51,56L51,62L40,61zM70,54L57,56L57,62L68,61z"/>
+            <path android:fillColor="#F3CF7A" android:pathData="M32,50L76,50L76,54L32,54z"/>
+          </vector>
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Maximus" android:icon="@drawable/icon" android:allowBackup="false" android:usesCleartextTraffic="true"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <activity android:name=".PlayerActivity" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+                  android:screenOrientation="sensorLandscape"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/antenna/PlayerActivity.java <<'EOF'
+          package com.example.antenna;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.widget.Toast;
+          import androidx.media3.common.*;
+          import androidx.media3.exoplayer.ExoPlayer;
+          import androidx.media3.ui.PlayerView;
+
+          public class PlayerActivity extends Activity {
+            private ExoPlayer player;
+            private PlayerView view;
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              view = new PlayerView(this);
+              view.setKeepScreenOn(true);
+              setContentView(view);
+            }
+            @Override protected void onStart() {
+              super.onStart();
+              player = new ExoPlayer.Builder(this)
+                  .setMediaSourceFactory(new androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+                      new androidx.media3.datasource.DefaultHttpDataSource.Factory()
+                          .setUserAgent("VLC/3.0.20 LibVLC/3.0.20").setAllowCrossProtocolRedirects(true)))
+                  .build();
+              player.addListener(new Player.Listener() {
+                @Override public void onPlayerError(PlaybackException e) {
+                  Toast.makeText(PlayerActivity.this, "Can't play this channel: " + e.getErrorCodeName(), Toast.LENGTH_LONG).show();
+                }
+              });
+              view.setPlayer(player);
+              player.setMediaItem(MediaItem.fromUri(getIntent().getStringExtra("url")));
+              player.prepare();
+              player.play();
+            }
+            @Override protected void onStop() { super.onStop(); player.release(); }
+          }
+          EOF
+          cat > app/src/main/java/com/example/antenna/MainActivity.java <<'EOF'
+          package com.example.antenna;
+          import android.app.Activity;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.text.*;
+          import android.widget.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          import java.util.regex.*;
+          import org.json.*;
+
+          public class MainActivity extends Activity {
+            static class Channel {
+              final String name, group, url;
+              Channel(String n, String g, String u) { name = n; group = g; url = u; }
+            }
+            private final List<Channel> all = new ArrayList<>(), shown = new ArrayList<>();
+            private final List<String> rows = new ArrayList<>();
+            private SharedPreferences prefs;
+            private ArrayAdapter<String> adapter;
+            private EditText search;
+            private String group;
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              prefs = getSharedPreferences("antenna", MODE_PRIVATE);
+              signIn();
+              if (prefs.contains("url")) load(prefs.getString("url", ""), prefs.getString("user", ""), prefs.getString("pass", ""));
+            }
+
+            private LinearLayout column() {
+              LinearLayout l = new LinearLayout(this);
+              l.setOrientation(LinearLayout.VERTICAL);
+              l.setPadding(32, 32, 32, 32);
+              return l;
+            }
+            private EditText field(LinearLayout l, String hint, String key, int type) {
+              EditText e = new EditText(this);
+              e.setHint(hint);
+              e.setInputType(InputType.TYPE_CLASS_TEXT | type);
+              e.setText(prefs.getString(key, ""));
+              l.addView(e);
+              return e;
+            }
+            private void signIn() {
+              all.clear();
+              group = null;
+              search = null;
+              LinearLayout l = column();
+              TextView title = new TextView(this);
+              title.setText("Maximus\nFor an M3U link, leave username and password empty.");
+              title.setTextSize(18);
+              l.addView(title);
+              EditText url = field(l, "Server or M3U address", "url", InputType.TYPE_TEXT_VARIATION_URI);
+              EditText user = field(l, "Username", "user", 0);
+              EditText pass = field(l, "Password", "pass", InputType.TYPE_TEXT_VARIATION_PASSWORD);
+              Button go = new Button(this);
+              go.setText("Load channels");
+              go.setOnClickListener(v -> load(url.getText().toString().trim(), user.getText().toString().trim(), pass.getText().toString().trim()));
+              l.addView(go);
+              setContentView(l);
+            }
+
+            private void load(String address, String user, String pass) {
+              String url = address.isEmpty() || address.contains("://") ? address : "http://" + address;
+              Toast.makeText(this, "Loading…", Toast.LENGTH_SHORT).show();
+              new Thread(() -> {
+                try {
+                  List<Channel> result = user.isEmpty() ? m3u(url) : xtream(url.replaceAll("/+$", ""), user, pass);
+                  if (result.isEmpty()) throw new IOException("No channels found");
+                  runOnUiThread(() -> {
+                    prefs.edit().putString("url", url).putString("user", user).putString("pass", pass).apply();
+                    all.clear();
+                    all.addAll(result);
+                    home();
+                  });
+                } catch (Exception e) {
+                  runOnUiThread(() -> new android.app.AlertDialog.Builder(this).setTitle("Couldn't load").setMessage(String.valueOf(e).replace(Uri.encode(pass.isEmpty() ? "\n" : pass), "***")).setPositiveButton("OK", null).show());
+                }
+              }).start();
+            }
+
+            private String fetch(String address) throws IOException {
+              HttpURLConnection c = (HttpURLConnection) new URL(address).openConnection();
+              c.setConnectTimeout(20000);
+              c.setReadTimeout(60000);
+              c.setRequestProperty("User-Agent", "VLC/3.0.20 LibVLC/3.0.20");
+              int code = c.getResponseCode();
+              if (code >= 300) throw new IOException("Server answered with code " + code);
+              try (InputStream in = c.getInputStream()) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                return out.toString("UTF-8");
+              } finally { c.disconnect(); }
+            }
+
+            private List<Channel> xtream(String host, String user, String pass) throws Exception {
+              List<Channel> result = new ArrayList<>();
+              String api = host + "/player_api.php?username=" + Uri.encode(user) + "&password=" + Uri.encode(pass) + "&action=get_";
+              for (String kind : new String[]{"live", "vod"}) {
+                boolean live = kind.equals("live");
+                try {
+                Map<String, String> names = new HashMap<>();
+                JSONArray cats = new JSONArray(fetch(api + kind + "_categories"));
+                for (int i = 0; i < cats.length(); i++)
+                  names.put(cats.getJSONObject(i).optString("category_id"), cats.getJSONObject(i).optString("category_name"));
+                JSONArray items = new JSONArray(fetch(api + kind + "_streams"));
+                for (int i = 0; i < items.length(); i++) {
+                  JSONObject o = items.getJSONObject(i);
+                  String link = host + (live ? "/live/" : "/movie/") + Uri.encode(user) + "/" + Uri.encode(pass) + "/"
+                      + o.optString("stream_id") + "." + (live ? "ts" : o.optString("container_extension", "mp4"));
+                  String cat = names.get(o.optString("category_id"));
+                  result.add(new Channel(o.optString("name"), (live ? "Live: " : "Movies: ") + (cat == null ? "Other" : cat), link));
+                }
+                } catch (Exception e) { if (live) throw e; }
+              }
+              return result;
+            }
+
+            private List<Channel> m3u(String url) throws Exception {
+              List<Channel> result = new ArrayList<>();
+              Pattern groups = Pattern.compile("group-title=\"([^\"]*)\"");
+              String info = null;
+              for (String raw : fetch(url).split("\n")) {
+                String line = raw.trim();
+                if (line.startsWith("#EXTINF")) info = line;
+                else if (info != null && !line.isEmpty() && !line.startsWith("#")) {
+                  Matcher m = groups.matcher(info);
+                  result.add(new Channel(info.substring(info.lastIndexOf(',') + 1), m.find() ? m.group(1) : "Other", line));
+                  info = null;
+                }
+              }
+              return result;
+            }
+
+            private void home() {
+              group = null;
+              LinearLayout l = column();
+              search = new EditText(this);
+              search.setHint("Search (hold a channel to favorite it)");
+              search.setSingleLine(true);
+              l.addView(search);
+              Button out = new Button(this);
+              out.setText("Sign out");
+              out.setOnClickListener(v -> { prefs.edit().clear().apply(); signIn(); });
+              l.addView(out);
+              ListView list = new ListView(this);
+              adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, rows);
+              list.setAdapter(adapter);
+              l.addView(list);
+              search.addTextChangedListener(new TextWatcher() {
+                public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+                public void onTextChanged(CharSequence s, int a, int b, int c) { refresh(); }
+                public void afterTextChanged(Editable s) {}
+              });
+              list.setOnItemClickListener((p, v, i, id) -> {
+                if (group == null && search.length() == 0) { group = rows.get(i); refresh(); }
+                else startActivity(new Intent(this, PlayerActivity.class).putExtra("url", shown.get(i).url));
+              });
+              list.setOnItemLongClickListener((p, v, i, id) -> {
+                if (group == null && search.length() == 0) return false;
+                Set<String> favs = new HashSet<>(prefs.getStringSet("favs", new HashSet<>()));
+                boolean added = favs.add(shown.get(i).url);
+                if (!added) favs.remove(shown.get(i).url);
+                prefs.edit().putStringSet("favs", favs).apply();
+                Toast.makeText(this, added ? "Added to favorites" : "Removed from favorites", Toast.LENGTH_SHORT).show();
+                refresh();
+                return true;
+              });
+              setContentView(l);
+              refresh();
+            }
+
+            private void refresh() {
+              rows.clear();
+              shown.clear();
+              String q = search.getText().toString().toLowerCase();
+              if (group == null && q.isEmpty()) {
+                Set<String> names = new TreeSet<>();
+                for (Channel c : all) names.add(c.group);
+                rows.add("★ Favorites");
+                rows.addAll(names);
+              } else {
+                Set<String> favs = prefs.getStringSet("favs", new HashSet<>());
+                for (Channel c : all) {
+                  boolean match = !q.isEmpty() ? c.name.toLowerCase().contains(q)
+                      : group.equals("★ Favorites") ? favs.contains(c.url) : c.group.equals(group);
+                  if (match) { shown.add(c); rows.add(c.name); }
+                }
+              }
+              adapter.notifyDataSetChanged();
+            }
+
+            @Override public void onBackPressed() {
+              if (search != null && search.length() > 0) search.setText("");
+              else if (search != null && group != null) { group = null; refresh(); }
+              else super.onBackPressed();
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug
+      - name: Publish the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Maximus.apk
+          gh release create "v${{ github.run_number }}" Maximus.apk --repo "${{ github.repository }}" --title "Maximus ${{ github.run_number }}" --notes "Android APK"
